@@ -45,8 +45,9 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
 
       - name: Check both images exist in ECR
         run: |
@@ -60,7 +61,7 @@ jobs:
         run: |
           terraform init \
             -backend-config=../envs/${{ inputs.environment }}/backend.hcl \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
 
       - name: Currently deployed tag
         run: |
@@ -80,7 +81,7 @@ jobs:
             echo '<details><summary>Show plan</summary>'
             echo
             echo '```'
-            terraform show -no-color tfplan | head -c 60000
+            terraform show -no-color tfplan | sed "s/$(aws sts get-caller-identity --query Account --output text)/<account-id>/g" | head -c 60000
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -113,15 +114,16 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
           role-duration-seconds: 7200
 
       - name: init
         run: |
           terraform init \
             -backend-config=../envs/${{ inputs.environment }}/backend.hcl \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
 
       # Re-plans and applies in one step instead of applying the plan file from
       # the plan job. A saved plan contains secret values, and job artifacts are

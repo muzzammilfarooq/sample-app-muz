@@ -1,6 +1,7 @@
-# Copy these into GitHub: Settings -> Secrets and variables -> Actions -> Variables.
-# None of them is secret: role ARNs and bucket names are useless without the
-# OIDC trust, which only this repository's workflows satisfy.
+# Copy these into GitHub: Settings -> Secrets and variables -> Actions.
+# AWS_REGION as a variable, the rest as secrets. They are useless without the
+# OIDC trust (only this repo's workflows satisfy it), but they contain the
+# account ID, and secrets are masked in public Actions logs.
 
 output "github_variables" {
   value = {

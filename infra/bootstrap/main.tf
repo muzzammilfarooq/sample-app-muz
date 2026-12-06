@@ -167,16 +167,27 @@ data "aws_iam_openid_connect_provider" "github" {
 
 locals {
   oidc_provider_arn = var.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : data.aws_iam_openid_connect_provider.github[0].arn
+
+  # The `sub` claim starts with the repo. Two formats exist:
+  #   classic   : repo:owner/name
+  #   immutable : repo:owner@<owner_id>/name@<repo_id>   (newer repos, survives renames)
+  # Check yours: gh api repos/OWNER/REPO/actions/oidc/customization/sub
+  sub_prefixes = compact(["repo:${var.github_repository}", var.github_oidc_sub_prefix])
+
+  # Where the workflow runs: a pull request, a branch, or a GitHub environment.
+  sub_suffixes = {
+    plan     = ["pull_request", "ref:refs/heads/main"]
+    ecr-push = ["ref:refs/heads/main"]
+    deploy   = ["environment:staging", "environment:production"]
+  }
 }
 
 # Builds a trust policy that accepts GitHub OIDC tokens whose `sub` claim
-# matches one of the given patterns. The `sub` claim says WHERE the workflow
-# runs: a pull request, a branch, or a GitHub environment.
+# matches one of the allowed prefix:suffix combinations.
 data "aws_iam_policy_document" "github_trust" {
   for_each = {
-    plan     = ["repo:${var.github_repository}:pull_request", "repo:${var.github_repository}:ref:refs/heads/main"]
-    ecr-push = ["repo:${var.github_repository}:ref:refs/heads/main"]
-    deploy   = ["repo:${var.github_repository}:environment:staging", "repo:${var.github_repository}:environment:production"]
+    for role, suffixes in local.sub_suffixes :
+    role => [for pair in setproduct(local.sub_prefixes, suffixes) : "${pair[0]}:${pair[1]}"]
   }
 
   statement {

@@ -13,6 +13,12 @@ variable "github_repository" {
   type        = string
 }
 
+variable "github_oidc_sub_prefix" {
+  description = "Immutable OIDC subject prefix, if the repo uses one, e.g. repo:owner@123/name@456. Get it from: gh api repos/OWNER/REPO/actions/oidc/customization/sub (sub_claim_prefix). Empty = classic format only."
+  type        = string
+  default     = ""
+}
+
 variable "create_github_oidc_provider" {
   description = "false if this AWS account already has the token.actions.githubusercontent.com provider (only one is allowed per account)."
   type        = bool
