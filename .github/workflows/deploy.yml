@@ -1,0 +1,103 @@
+# Runs on every merge (push) to main, and by hand for rollbacks.
+#
+#   push to main:
+#     build-push (both images, tagged with the commit SHA)
+#       -> staging    (plan, apply, smoke test)
+#       -> production (plan, WAIT FOR APPROVAL, apply, smoke test)
+#
+#   Run workflow (manual, "workflow_dispatch") with image_tag = an older SHA:
+#     skips the build, deploys that existing image to staging, then production
+#     after approval. This is the rollback path. See RUNBOOK.md.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag (full git SHA) already in ECR. Use an older one to roll back."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One deploy at a time. A second merge waits for the first to finish instead
+# of cancelling it halfway through a terraform apply.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: resolve image tag
+    runs-on: ubuntu-24.04
+    outputs:
+      image_tag: ${{ steps.tag.outputs.image_tag }}
+    steps:
+      - id: tag
+        run: |
+          TAG="${{ inputs.image_tag || github.sha }}"
+          if ! [[ "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::image_tag must be a full 40-character git SHA, got '$TAG'"
+            exit 1
+          fi
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Deploying image tag \`$TAG\` (${{ github.event_name }})" >> "$GITHUB_STEP_SUMMARY"
+
+  build-push:
+    name: build + push ${{ matrix.service }}
+    needs: resolve
+    if: github.event_name == 'push' # rollbacks reuse an existing image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        service: [orders-api, notify-svc]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: apps/${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ vars.ECR_REGISTRY }}/learning-app/${{ matrix.service }}:${{ needs.resolve.outputs.image_tag }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  staging:
+    needs: [resolve, build-push]
+    # build-push is "skipped" on a manual rollback; still run in that case.
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/terraform-deploy.yml
+    with:
+      environment: staging
+      image_tag: ${{ needs.resolve.outputs.image_tag }}
+    permissions:
+      contents: read
+      id-token: write
+
+  production:
+    needs: [resolve, staging]
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/terraform-deploy.yml
+    with:
+      environment: production
+      image_tag: ${{ needs.resolve.outputs.image_tag }}
+    permissions:
+      contents: read
+      id-token: write

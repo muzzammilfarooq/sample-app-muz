@@ -1,0 +1,5 @@
+node_modules/
+test/
+eslint.config.js
+Dockerfile
+.dockerignore

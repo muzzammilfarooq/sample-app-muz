@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+db.sqlite3
+.ruff_cache/
+Dockerfile
+.dockerignore
+requirements-dev.txt

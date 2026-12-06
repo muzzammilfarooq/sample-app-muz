@@ -1,0 +1,7 @@
+# cp terraform.tfvars.example terraform.tfvars, then edit.
+github_repository = "your-github-user/learning-app"
+region            = "us-east-1"
+
+# Set to false if `aws iam list-open-id-connect-providers` already shows
+# token.actions.githubusercontent.com in this account.
+create_github_oidc_provider = true

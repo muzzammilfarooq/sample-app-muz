@@ -1,0 +1,61 @@
+# Local environment: both services + MySQL.
+#   docker compose up --build
+#   curl localhost:8000/orders     (orders-api)
+#   curl localhost:3000/notify     (notify-svc)
+#
+# Passwords here are throwaway local values. In AWS they come from Secrets Manager.
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: orders
+      MYSQL_USER: orders
+      MYSQL_PASSWORD: local-orders-password
+      MYSQL_ROOT_PASSWORD: local-root-password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-plocal-root-password"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  orders-api:
+    build: ./apps/orders-api
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: orders
+      DB_USER: orders
+      DB_PASSWORD: local-orders-password
+      DJANGO_SECRET_KEY: local-only-not-a-real-secret
+      DJANGO_DEBUG: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy   # wait for MySQL to accept connections
+    healthcheck:
+      # The slim image has no curl, so use Python to call /health.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  notify-svc:
+    build: ./apps/notify-svc
+    environment:
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mysql-data:

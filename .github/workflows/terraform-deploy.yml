@@ -1,0 +1,150 @@
+# Reusable workflow: deploy one environment. Called by deploy.yml twice
+# (staging, then production) so both follow exactly the same steps.
+#
+#   plan  : read-only role. Checks the images exist, runs terraform plan and
+#           shows it in the run summary. For production this is what the
+#           approver reviews.
+#   apply : runs inside the GitHub environment. For "production" GitHub
+#           pauses here until a required reviewer clicks Approve. Uses the
+#           deploy role, applies, waits for ECS to be stable, smoke tests.
+
+name: terraform-deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      image_tag:
+        required: true
+        type: string
+
+env:
+  TF_VERSION: 1.14.3
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+
+jobs:
+  plan:
+    name: plan ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/stack
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Check both images exist in ECR
+        run: |
+          for svc in orders-api notify-svc; do
+            aws ecr describe-images --repository-name "learning-app/$svc" \
+              --image-ids imageTag=${{ inputs.image_tag }} --query 'imageDetails[0].imagePushedAt' --output text \
+              || { echo "::error::learning-app/$svc:${{ inputs.image_tag }} not found in ECR"; exit 1; }
+          done
+
+      - name: init
+        run: |
+          terraform init \
+            -backend-config=../envs/${{ inputs.environment }}/backend.hcl \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Currently deployed tag
+        run: |
+          CURRENT=$(terraform output -raw image_tag 2>/dev/null || echo "none (first deploy)")
+          echo "Current: \`$CURRENT\`  ->  New: \`${{ inputs.image_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: plan
+        run: |
+          terraform plan -lock=false -no-color -out=tfplan \
+            -var-file=../envs/${{ inputs.environment }}/terraform.tfvars \
+            -var="image_tag=${{ inputs.image_tag }}"
+
+      - name: Plan to job summary
+        run: |
+          {
+            echo "### Terraform plan: ${{ inputs.environment }}"
+            echo '<details><summary>Show plan</summary>'
+            echo
+            echo '```'
+            terraform show -no-color tfplan | head -c 60000
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: apply ${{ inputs.environment }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    # The GitHub environment is where approval rules live. Its name also goes
+    # into the OIDC token, which is what the deploy role's trust policy checks.
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.out.outputs.base_url }}
+    concurrency:
+      group: terraform-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/stack
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # so `terraform output -raw` prints plain values
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 7200
+
+      - name: init
+        run: |
+          terraform init \
+            -backend-config=../envs/${{ inputs.environment }}/backend.hcl \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      # Re-plans and applies in one step instead of applying the plan file from
+      # the plan job. A saved plan contains secret values, and job artifacts are
+      # readable by anyone with read access to the repo. See README trade-offs.
+      # The ECS services have wait_for_steady_state, so this step only succeeds
+      # once the new tasks are healthy behind the ALB (or ECS rolled back).
+      - name: apply
+        run: |
+          terraform apply -auto-approve \
+            -var-file=../envs/${{ inputs.environment }}/terraform.tfvars \
+            -var="image_tag=${{ inputs.image_tag }}"
+
+      - id: out
+        name: outputs
+        run: echo "base_url=$(terraform output -raw base_url)" >> "$GITHUB_OUTPUT"
+
+      # -k: the default setup uses a self-signed certificate. Drop it once
+      # domain_name is set and the certificate is a real ACM one.
+      - name: Smoke test
+        run: |
+          BASE="${{ steps.out.outputs.base_url }}"
+          for path in /orders /notify; do
+            echo "GET $BASE$path"
+            curl -fsSk --retry 10 --retry-all-errors --retry-delay 6 "$BASE$path"
+            echo
+          done

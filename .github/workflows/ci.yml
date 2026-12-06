@@ -1,0 +1,196 @@
+# Runs on every pull request to main.
+#
+#   orders-api ─┐
+#               ├─> build-images (both, not pushed)
+#   notify-svc ─┘
+#   terraform-checks ─> terraform-plan (staging + production)
+#
+# Nothing here changes AWS. The plan role is read-only.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+# Default token permissions for every job: read the repo, nothing else.
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the older, now pointless run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: 1.14.3
+
+jobs:
+  orders-api:
+    name: orders-api / lint + test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/orders-api
+
+    # A real MySQL next to the job, same version as RDS and docker-compose.
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: orders
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+      DB_NAME: orders
+      DB_USER: root # root so Django can create the throwaway test_orders database
+      DB_PASSWORD: ci-root-password
+      DJANGO_SECRET_KEY: ci-only-not-secret
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/orders-api/requirements*.txt
+
+      - name: Install MySQL client headers (needed to build mysqlclient)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmysqlclient-dev pkg-config
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Test (against MySQL)
+        run: python manage.py test -v 2
+
+  notify-svc:
+    name: notify-svc / lint + test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/notify-svc
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/notify-svc/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  build-images:
+    name: build ${{ matrix.service }}
+    needs: [orders-api, notify-svc]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        service: [orders-api, notify-svc]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Proves the Dockerfile builds. push: false = nothing leaves the runner.
+      - uses: docker/build-push-action@v7
+        with:
+          context: apps/${{ matrix.service }}
+          platforms: linux/amd64
+          push: false
+          tags: ${{ matrix.service }}:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  terraform-checks:
+    name: terraform / fmt + validate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      - name: validate
+        run: |
+          for dir in infra/bootstrap infra/stack; do
+            echo "::group::$dir"
+            terraform -chdir=$dir init -backend=false -input=false
+            terraform -chdir=$dir validate
+            echo "::endgroup::"
+          done
+
+  terraform-plan:
+    name: terraform / plan ${{ matrix.environment }}
+    needs: terraform-checks
+    runs-on: ubuntu-24.04
+    # Skip until AWS is wired up (repo variable set), and for PRs from forks
+    # (GitHub does not give forks an OIDC token).
+    if: vars.AWS_PLAN_ROLE_ARN != '' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write # lets the job request an OIDC token to assume the AWS role
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [staging, production]
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: init
+        working-directory: infra/stack
+        run: |
+          terraform init \
+            -backend-config=../envs/${{ matrix.environment }}/backend.hcl \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      # image_tag = this PR's commit, i.e. what would be deployed if merged.
+      - name: plan
+        working-directory: infra/stack
+        run: |
+          terraform plan -lock=false -no-color -out=tfplan \
+            -var-file=../envs/${{ matrix.environment }}/terraform.tfvars \
+            -var="image_tag=${{ github.event.pull_request.head.sha }}"
+
+      - name: Plan to job summary
+        working-directory: infra/stack
+        run: |
+          {
+            echo "### Terraform plan: ${{ matrix.environment }}"
+            echo '<details><summary>Show plan</summary>'
+            echo
+            echo '```'
+            terraform show -no-color tfplan | head -c 60000
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,22 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+crash.log
+infra/bootstrap/terraform.tfvars
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+db.sqlite3
+
+# Node
+node_modules/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

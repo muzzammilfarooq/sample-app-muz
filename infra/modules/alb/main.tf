@@ -1,0 +1,195 @@
+# Public Application Load Balancer.
+#
+#   :80  -> 301 redirect to :443
+#   :443 -> TLS terminated with an ACM certificate
+#           default action: 404. Each service adds its own path rule
+#           (/orders*, /notify*) from the ecs-service module.
+#
+# Certificate:
+#   domain_name set   -> real ACM certificate, validated through Route 53 DNS,
+#                        plus an alias record pointing the name at the ALB.
+#   domain_name empty -> self-signed certificate imported into ACM. HTTPS works,
+#                        browsers warn. Good enough to learn without owning a domain.
+
+locals {
+  use_real_cert = var.domain_name != ""
+}
+
+resource "aws_security_group" "alb" {
+  name        = "${var.name}-alb"
+  description = "Public ALB: HTTP/HTTPS in from the internet"
+  vpc_id      = var.vpc_id
+  tags        = { Name = "${var.name}-alb" }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "https" {
+  security_group_id = aws_security_group.alb.id
+  description       = "HTTPS from anywhere"
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+}
+
+resource "aws_vpc_security_group_ingress_rule" "http" {
+  security_group_id = aws_security_group.alb.id
+  description       = "HTTP from anywhere (redirected to HTTPS)"
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 80
+  to_port           = 80
+}
+
+# No egress rules here on purpose. Each ecs-service adds one egress rule from
+# this SG to its own SG on its container port, and nothing else.
+
+resource "aws_lb" "this" {
+  name               = var.name
+  load_balancer_type = "application"
+  internal           = false
+  subnets            = var.public_subnet_ids
+  security_groups    = [aws_security_group.alb.id]
+
+  drop_invalid_header_fields = true
+  enable_deletion_protection = var.deletion_protection
+}
+
+# ---------- certificate: real (ACM + Route 53) ----------
+
+resource "aws_acm_certificate" "real" {
+  count = local.use_real_cert ? 1 : 0
+
+  domain_name       = var.domain_name
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_route53_record" "cert_validation" {
+  for_each = local.use_real_cert ? {
+    for o in aws_acm_certificate.real[0].domain_validation_options : o.domain_name => o
+  } : {}
+
+  zone_id = var.route53_zone_id
+  name    = each.value.resource_record_name
+  type    = each.value.resource_record_type
+  records = [each.value.resource_record_value]
+  ttl     = 60
+}
+
+resource "aws_acm_certificate_validation" "real" {
+  count = local.use_real_cert ? 1 : 0
+
+  certificate_arn         = aws_acm_certificate.real[0].arn
+  validation_record_fqdns = [for r in aws_route53_record.cert_validation : r.fqdn]
+}
+
+resource "aws_route53_record" "alias" {
+  count = local.use_real_cert ? 1 : 0
+
+  zone_id = var.route53_zone_id
+  name    = var.domain_name
+  type    = "A"
+
+  alias {
+    name                   = aws_lb.this.dns_name
+    zone_id                = aws_lb.this.zone_id
+    evaluate_target_health = true
+  }
+}
+
+# ---------- certificate: self-signed fallback ----------
+
+resource "tls_private_key" "self_signed" {
+  count = local.use_real_cert ? 0 : 1
+
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "self_signed" {
+  count = local.use_real_cert ? 0 : 1
+
+  private_key_pem       = tls_private_key.self_signed[0].private_key_pem
+  validity_period_hours = 24 * 365
+  early_renewal_hours   = 24 * 30
+  dns_names             = [aws_lb.this.dns_name]
+  allowed_uses          = ["key_encipherment", "digital_signature", "server_auth"]
+
+  subject {
+    common_name  = "${var.name}.self-signed"
+    organization = "learning-app"
+  }
+}
+
+resource "aws_acm_certificate" "self_signed" {
+  count = local.use_real_cert ? 0 : 1
+
+  private_key      = tls_private_key.self_signed[0].private_key_pem
+  certificate_body = tls_self_signed_cert.self_signed[0].cert_pem
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+locals {
+  certificate_arn = local.use_real_cert ? aws_acm_certificate_validation.real[0].certificate_arn : aws_acm_certificate.self_signed[0].arn
+}
+
+# ---------- listeners ----------
+
+resource "aws_lb_listener" "https" {
+  load_balancer_arn = aws_lb.this.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06" # TLS 1.2+ only
+  certificate_arn   = local.certificate_arn
+
+  default_action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "application/json"
+      status_code  = "404"
+      message_body = "{\"error\":\"not found\"}"
+    }
+  }
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.this.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type = "redirect"
+    redirect {
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+}
+
+# ---------- alarm: 5xx generated by the ALB itself ----------
+# 502/503/504 from the ALB (no healthy targets, target timed out, ...).
+# Per-service 5xx from the app is alarmed in the ecs-service module.
+
+resource "aws_cloudwatch_metric_alarm" "elb_5xx" {
+  alarm_name          = "${var.name}-alb-5xx"
+  alarm_description   = "ALB returned 5xx itself (no healthy targets, timeouts). Check target health first."
+  namespace           = "AWS/ApplicationELB"
+  metric_name         = "HTTPCode_ELB_5XX_Count"
+  dimensions          = { LoadBalancer = aws_lb.this.arn_suffix }
+  statistic           = "Sum"
+  period              = 60
+  evaluation_periods  = 5
+  datapoints_to_alarm = 3
+  threshold           = 10
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [var.alarm_topic_arn]
+  ok_actions          = [var.alarm_topic_arn]
+}
