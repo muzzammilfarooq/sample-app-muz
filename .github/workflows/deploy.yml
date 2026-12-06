@@ -63,8 +63,9 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
 
       - uses: aws-actions/amazon-ecr-login@v2
 
@@ -75,7 +76,7 @@ jobs:
           context: apps/${{ matrix.service }}
           platforms: linux/amd64
           push: true
-          tags: ${{ vars.ECR_REGISTRY }}/learning-app/${{ matrix.service }}:${{ needs.resolve.outputs.image_tag }}
+          tags: ${{ secrets.ECR_REGISTRY }}/learning-app/${{ matrix.service }}:${{ needs.resolve.outputs.image_tag }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
@@ -87,6 +88,7 @@ jobs:
     with:
       environment: staging
       image_tag: ${{ needs.resolve.outputs.image_tag }}
+    secrets: inherit
     permissions:
       contents: read
       id-token: write
@@ -98,6 +100,7 @@ jobs:
     with:
       environment: production
       image_tag: ${{ needs.resolve.outputs.image_tag }}
+    secrets: inherit
     permissions:
       contents: read
       id-token: write

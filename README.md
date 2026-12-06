@@ -114,7 +114,10 @@ This uses local state, so keep `infra/bootstrap/terraform.tfstate` safe. You can
 
 ### 2. GitHub settings
 
-1. **Settings → Secrets and variables → Actions → Variables**: add every key from `github_variables` (`AWS_REGION`, `TF_STATE_BUCKET`, `ECR_REGISTRY`, `AWS_PLAN_ROLE_ARN`, `AWS_ECR_PUSH_ROLE_ARN`, `AWS_DEPLOY_ROLE_ARN`). These are variables, not secrets. There are no AWS keys anywhere: GitHub gets short-lived credentials through OIDC.
+1. **Settings → Secrets and variables → Actions**:
+   - **Secrets**: `TF_STATE_BUCKET`, `ECR_REGISTRY`, `AWS_PLAN_ROLE_ARN`, `AWS_ECR_PUSH_ROLE_ARN`, `AWS_DEPLOY_ROLE_ARN` (values from `terraform output github_variables`). They are not dangerous on their own, but they contain the AWS account ID, and secrets are masked in Actions logs. On a public repo the logs are public.
+   - **Variables**: `AWS_REGION` = `us-east-1`, and `AWS_ENABLED` = `true` (turns on the Terraform plan in CI).
+   - There are no AWS keys anywhere: GitHub gets short-lived credentials through OIDC. The workflows also mask the account ID (`mask-aws-account-id`) and strip it from plan summaries.
 2. **Settings → Environments**: create `staging` and `production`.
    - `production`: add yourself under **Required reviewers**. This is the manual approval gate.
    - Both: **Deployment branches** = `main` only.
