@@ -34,6 +34,12 @@ RUNBOOK.md             point-in-time DB restore, rolling back a bad release
 
 ## Architecture
 
+![AWS architecture](docs/architecture.png)
+
+![CI/CD pipeline](docs/cicd.png)
+
+Both images are generated from [docs/architecture.py](docs/architecture.py) (`pip install diagrams`, needs Graphviz). Same picture as text:
+
 ```mermaid
 flowchart TB
   user([Client]) -->|HTTPS 443<br/>HTTP 80 redirects| alb
