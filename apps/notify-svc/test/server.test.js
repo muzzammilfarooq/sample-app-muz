@@ -27,7 +27,9 @@ test('GET /health returns ok', async () => {
 test('GET /notify returns notified', async () => {
   const res = await fetch(`${baseUrl}/notify`);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).notified, true);
+  const body = await res.json();
+  assert.equal(body.notified, true);
+  assert.equal(body.version, 'dev');
 });
 
 test('unknown path returns 404', async () => {
