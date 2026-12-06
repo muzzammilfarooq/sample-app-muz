@@ -144,7 +144,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Skip until AWS is wired up (repo variable set), and for PRs from forks
     # (GitHub does not give forks an OIDC token).
-    if: vars.AWS_PLAN_ROLE_ARN != '' && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.AWS_ENABLED == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       id-token: write # lets the job request an OIDC token to assume the AWS role
@@ -164,15 +164,16 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
 
       - name: init
         working-directory: infra/stack
         run: |
           terraform init \
             -backend-config=../envs/${{ matrix.environment }}/backend.hcl \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
 
       # image_tag = this PR's commit, i.e. what would be deployed if merged.
       - name: plan
@@ -190,7 +191,7 @@ jobs:
             echo '<details><summary>Show plan</summary>'
             echo
             echo '```'
-            terraform show -no-color tfplan | head -c 60000
+            terraform show -no-color tfplan | sed "s/$(aws sts get-caller-identity --query Account --output text)/<account-id>/g" | head -c 60000
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
