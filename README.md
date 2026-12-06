@@ -214,4 +214,3 @@ Automated backups take a daily snapshot and ship transaction logs every 5 minute
 | **Total** | **~$98** | **~$201** |
 
 Shared: ECR storage and the state bucket, about $1. Autoscaling above the minimum adds $9 per extra task. Biggest levers: NAT gateways are a third of the bill (VPC endpoints or IPv6 egress only pay off at larger scale), Graviton saves about 20% on Fargate, and Savings Plans or reserved instances cut Fargate and RDS by 30-50%. For learning, run staging only and `terraform destroy` it when done: about $0.13/hour.
-# sample-app-muz
