@@ -7,6 +7,8 @@
 const http = require('node:http');
 
 const SERVICE = 'notify-svc';
+// Image tag (git SHA) set by Terraform, so you can see which release answered.
+const VERSION = process.env.APP_VERSION || 'dev';
 
 function log(level, message, fields = {}) {
   console.log(JSON.stringify({ time: new Date().toISOString(), level, service: SERVICE, message, ...fields }));
@@ -22,7 +24,7 @@ function sendJson(res, status, body) {
 const routes = {
   '/health': () => ({ status: 200, body: { status: 'ok', service: SERVICE } }),
   '/notify/health': () => ({ status: 200, body: { status: 'ok', service: SERVICE } }),
-  '/notify': () => ({ status: 200, body: { notified: true, service: SERVICE } }),
+  '/notify': () => ({ status: 200, body: { notified: true, service: SERVICE, version: VERSION } }),
 };
 
 function createServer() {
